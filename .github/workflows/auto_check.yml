@@ -1,0 +1,95 @@
+name: 7-Zip Update Checker
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # Runs daily at midnight
+  workflow_dispatch: # Allows manual triggering for testing
+
+jobs:
+  check-and-tag:
+    runs-on: ubuntu-latest
+    # ESSENTIAL: Grants GITHUB_TOKEN the power to create tags
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Fetch and Process Version
+        id: version_logic
+        run: |
+          # 1. Scrape the filename
+          RAW_STR=$(curl -s https://www.7-zip.org/download.html | grep -oP '7z\d+-linux-x64.tar.xz' | head -1)
+
+          # 2. Extract ONLY the version part (the digits immediately after '7z')
+          # This regex looks for digits that follow '7z' but stop before '-linux'
+          VERSION_NUM=$(echo "$RAW_STR" | grep -oP '(?<=7z)\d+(?=-linux)')
+          echo "Cleaned version numbers: $VERSION_NUM"
+
+          # 3. Process with IFS
+          # If VERSION_NUM is 2501:
+          # MAJOR = 25 (index 0, len 2)
+          # MINOR = 01 (index 2, len 2)
+          V_MAJOR="${VERSION_NUM:0:2}"
+          V_MINOR="${VERSION_NUM:2:2}"
+
+          IFS=' ' read -r MAJOR MINOR <<< "$V_MAJOR $V_MINOR"
+          FORMATTED_VER="$MAJOR.$MINOR"
+
+          if [ -z "$MAJOR" ]; then
+            echo "ERROR: Could not parse version correctly."
+            exit 1
+          fi
+
+          echo "Detected Version: $FORMATTED_VER"
+          echo "NEW_TAG=v$FORMATTED_VER" >> $GITHUB_OUTPUT
+      - name: Check if Tag Already Exists
+        id: check_tag
+        run: |
+          TAG_NAME="${{ steps.version_logic.outputs.NEW_TAG }}"
+
+          # Check GitHub API to see if the tag reference exists
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/repos/${{ github.repository }}/git/refs/tags/$TAG_NAME)
+
+          if [ "$HTTP_STATUS" == "200" ]; then
+            echo "EXISTS=true" >> $GITHUB_OUTPUT
+            echo "Tag $TAG_NAME already exists. No action needed."
+          else
+            echo "EXISTS=false" >> $GITHUB_OUTPUT
+            echo "Tag $TAG_NAME not found. Proceeding with creation."
+          fi
+
+      - name: Create Tag
+        # Only run if the version is new and not empty
+        if: steps.check_tag.outputs.EXISTS == 'false' && steps.version_logic.outputs.NEW_TAG != 'v.'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = "${{ steps.version_logic.outputs.NEW_TAG }}";
+            console.log(`Creating new tag: ${tag}`);
+            try {
+              await github.rest.git.createRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: `refs/tags/${tag}`,
+                sha: context.sha
+              });
+            } catch (error) {
+              core.setFailed(`Failed to create tag: ${error.message}`);
+            }
+
+      - name: Trigger Build Workflow
+        if: steps.check_tag.outputs.EXISTS == 'false'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.WORKFLOW_GITHUB_TOKEN }}
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'release.yml',
+              ref: 'refs/tags/${{ steps.version_logic.outputs.NEW_TAG }}'
+            });

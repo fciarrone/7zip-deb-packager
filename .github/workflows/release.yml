@@ -1,0 +1,68 @@
+---
+name: Build and Release .deb
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_call: # Allows other workflows to call this one
+  workflow_dispatch: # Allows manual triggering
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Extract Version from Tag
+        id: get_version
+        run: |
+          TAG=${GITHUB_REF#refs/tags/v}
+          echo "VERSION=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y binutils wget
+
+      - name: Run Build Script
+        run: |
+          chmod +x buildscript/build_7z.sh
+          ./buildscript/build_7z.sh "${{ steps.get_version.outputs.VERSION }}"
+
+      - name: Generate SHA256 Checksum
+        run: |
+          # Gera o hash para todos os arquivos .deb encontrados
+          for file in *.deb; do
+            sha256sum "$file" > "$file.sha256"
+          done
+
+      - name: List Files (Debug)
+        run: ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.deb
+            *.sha256
+          name: '7-Zip Release ${{ steps.get_version.outputs.VERSION }}'
+          body: |
+            Automated build of 7-Zip v${{ steps.get_version.outputs.VERSION }} for Linux (amd64).
+
+            ### How to verify the download
+            1. Download both the `.deb` and the `.deb.sha256` files.
+            2. Run the following command in your terminal:
+               ```bash
+               sha256sum -c *.deb.sha256
+               ```
+
+            ### Installation
+            ```bash
+            sudo dpkg -i 7zip-linux_${{ steps.get_version.outputs.VERSION }}_amd64.deb
+            ```
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
